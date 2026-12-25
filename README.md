@@ -1,78 +1,240 @@
-# Drumska Strela | Driver Input Generator
+# Driver Input Generator – Drumska Strela
 
-Offline open-loop test scenarios for Python 3.10+. Open this folder in VS Code. Select the .venv interpreter and press F5 with the Python Debugger extension for an oval.
+Python alat za automatsko generisanje komandi vozača na osnovu
+geometrije staze, namenjen testiranju Torque Vectoring algoritama
+u MATLAB/Simulink okruženju.
 
-## Windows PowerShell
+## 1. Princip rada
 
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
-    python -m pip install -r requirements.txt
+Generator na osnovu X i Y koordinata srednje linije staze određuje:
 
-If activation is disabled, use .\.venv\Scripts\python.exe instead of python in each command.
+- Zakrivljenost putanje
+- Ugao zakretanja točkova
+- Ugao volana
+- Referentnu brzinu vozila
+- Položaj pedale gasa i kočnice
 
-## macOS / Linux
+Dobijeni signali se prevode u vremenski domen i eksportuju
+u MATLAB.
 
-    python3 -m venv .venv
-    source .venv/bin/activate
-    python -m pip install -r requirements.txt
+## 2. Matematički model
 
-## Run from the project root
+### 2.1. Zakrivljenost putanje
 
-    python -m unittest -v
-    python driver.py tracks/acceleration.csv --open
-    python driver.py tracks/oval.csv --closed
-    python driver.py tracks/slalom.csv --open --end 0
-    python driver.py tracks/slalom.csv --open --start 3 --end 2 --vmax 15 --out runs
-    python driver.py --help
+Koordinate staze se interpoliraju pomoću Cubic Spline interpolacije.
+Zakrivljenost putanje računa se preko prvog i drugog izvoda koordinata.
 
-These synthetic examples are a 75 m straight, ellipse and sinusoid. None is an official track. Supply ordered planar coordinates in metres with header x,y. No GPS degrees. Closed paths may repeat the first point at the end. Each run prints a unique directory, sample count, duration in seconds and final speed in m/s.
+$$
+\kappa = \frac{x'y''-y'x''}{(x'^2+y'^2)^{3/2}}
+$$
 
-| Option | Default | Meaning |
-|---|---:|---|
-| --wheelbase | 1.6 | m, matches vehicleParams.L in the supplied initialization script |
-| --ratio | 5 | steering wheel angle / equivalent road-wheel angle |
-| --wheel-limit | 30 | absolute road-wheel limit in degrees |
-| --mu | 1.2 | effective lateral friction coefficient |
-| --vmax | 30 | m/s |
-| --accel / --decel | 4 / 7 | positive magnitudes in m/s^2 |
-| --ds | 0.1 | nominal chord parameter spacing in m |
-| --dt | 0.01 | output interval in seconds |
-| --start / --end | 0 / free | exact boundary speeds in m/s |
+$$
+|\kappa|=\frac{1}{R}
+$$
 
-Defaults are illustrative, with no claim of measured vehicle performance. Consecutive duplicates are removed. A natural or periodic cubic spline interpolates the points without noise filtering. The grid includes extra subdivisions per input segment. Chord sums approximate arc length. Signed curvature is (x'y'' - y'x'') / (x'^2 + y'^2)^1.5. Positive means left in right-handed XY. Equivalent front angle is atan(wheelbase * curvature). Excess steering is rejected at checked samples. Inspect noisy, sparse or crossing tracks and refine ds to check convergence. Between-sample extrema can escape checks.
+- $\kappa$ — zakrivljenost putanje [1/m]
+- $R$ — radijus krivine [m]
 
-Speed at grid nodes is capped by min(vmax, sqrt(mu*9.81/max(abs(curvature),1e-12))). Forward acceleration and backward braking passes bound squared speed changes by 2*a*ds. A closed path runs once with no periodic speed constraint. Segment duration is 2*ds/(v0+v1). Constant segment acceleration is (v1^2-v0^2)/(2*ds). Output starts at zero and includes the exact finish, so the last interval may be shorter. The endpoint retains the last segment acceleration command. Stop playback there.
+Pozitivna zakrivljenost označava levu krivinu, negativna desnu,
+dok nulta zakrivljenost predstavlja pravac.
 
-## Files and MATLAB
+### 2.2. Ugao zakretanja točkova
 
-Each run contains driver_inputs.csv and driver_inputs.mat with identical numeric columns (MAT doubles N by 1), driver_inputs.m generated from adapter.m, driver_inputs.png and track_profile.png.
+Na osnovu kinematičkog Bicycle modela važi:
 
-| Fields | Units |
+$$
+\tan(\delta)=L\kappa
+$$
+
+$$
+\boxed{\delta=\arctan(L\kappa)}
+$$
+
+- $\delta$ — ekvivalentni ugao zakretanja prednjih točkova [rad]
+- $L$ — međuosovinsko rastojanje [m]
+- $\kappa$ — zakrivljenost putanje [1/m]
+
+### 2.3. Ugao volana
+
+Ugao volana određuje se pomoću prenosnog odnosa upravljačkog sistema.
+
+$$
+\delta_{volan}=i_s\cdot\delta
+$$
+
+- $\delta_{volan}$ — ugao volana
+- $i_s$ — prenosni odnos upravljačkog sistema
+
+### 2.4. Maksimalna brzina u krivini
+
+Bočno ubrzanje vozila određeno je izrazom:
+
+$$
+a_y=\frac{v^2}{R}=v^2|\kappa|
+$$
+
+Maksimalno raspoloživo bočno ubrzanje aproksimira se izrazom:
+
+$$
+a_{y,max}=\mu g
+$$
+
+Odatle se dobija maksimalna dozvoljena brzina duž putanje:
+
+$$
+v_{lim}=\min\left(v_{max},\sqrt{\frac{\mu g}{|\kappa|}}\right)
+$$
+
+- $\mu$ — efektivni koeficijent trenja
+- $g$ — gravitaciono ubrzanje (9.81 m/s²)
+- $v_{max}$ — maksimalna brzina vozila [m/s]
+
+Na pravcu se primenjuje ograničenje maksimalne brzine vozila.
+
+### 2.5. Generisanje profila brzine
+
+Profil brzine određuje se pomoću dva prolaska kroz putanju.
+
+**Forward pass — ograničenje ubrzanja**
+
+$$
+v_{i+1}=\min\left(v_{i+1},\sqrt{v_i^2+2a_{max}\Delta s}\right)
+$$
+
+**Backward pass — ograničenje kočenja**
+
+$$
+v_i=\min\left(v_i,\sqrt{v_{i+1}^2+2a_{brake}\Delta s}\right)
+$$
+
+- $a_{max}$ — maksimalno ubrzanje [m/s²]
+- $a_{brake}$ — maksimalni intenzitet usporenja [m/s²]
+- $\Delta s$ — rastojanje između susednih tačaka [m]
+
+Na ovaj način određuje se kada vozilo treba da ubrzava
+i kada treba da započne kočenje pre ulaska u krivinu.
+
+### 2.6. Generisanje komandi gasa i kočnice
+
+Potrebno longitudinalno ubrzanje računa se iz profila brzine.
+
+$$
+a_x=\frac{v_{i+1}^2-v_i^2}{2\Delta s}
+$$
+
+Komanda gasa:
+
+$$
+Throttle=\min\left(1,\max\left(0,\frac{a_x}{a_{max}}\right)\right)
+$$
+
+Komanda kočnice:
+
+$$
+Brake=\min\left(1,\max\left(0,\frac{-a_x}{a_{brake}}\right)\right)
+$$
+
+Obe komande su normalizovane u opsegu [0,1] i ne mogu
+biti istovremeno aktivne.
+
+### 2.7. Prelazak u vremenski domen
+
+Vreme potrebno za prelazak između dve susedne tačke računa se kao:
+
+$$
+\Delta t=\frac{2\Delta s}{v_i+v_{i+1}}
+$$
+
+$$
+t_{i+1}=t_i+\Delta t
+$$
+
+Signali se zatim uzorkuju sa vremenskim korakom od 0.01 s
+(100 Hz), uz uključivanje krajnjeg trenutka vožnje.
+
+## 3. Parametri modela
+
+| Parametar | Oznaka | Podrazumevana vrednost |
+|---|---|---|
+| Međuosovinsko rastojanje | L | 1.6 m |
+| Prenosni odnos upravljača | i_s | 5 |
+| Koeficijent trenja | μ | 1.2 |
+| Maksimalna brzina | v_max | 30 m/s |
+| Maksimalno ubrzanje | a_max | 4 m/s² |
+| Maksimalno usporenje | a_brake | 7 m/s² |
+| Prostorna rezolucija | Δs | 0.1 m |
+| Vremenski korak | Δt | 0.01 s |
+
+Parametri predstavljaju početne vrednosti za razvoj i testiranje
+i zahtevaju kalibraciju prema karakteristikama vozila.
+
+## 4. Dostupne staze
+
+- Acceleration – 75 m
+- Skidpad
+- Slalom
+- Oval
+
+Moguće je učitati proizvoljnu stazu u CSV formatu sa X i Y
+koordinatama izraženim u metrima.
+
+## 5. Pokretanje programa
+
+Instalacija potrebnih biblioteka:
+
+```bash
+pip install -r requirements.txt
+```
+
+Primer pokretanja za Skidpad:
+
+```bash
+python driver.py tracks/skidpad.csv --open --end 0
+```
+
+## 6. Izlazni fajlovi
+
+| Fajl | Opis |
 |---|---|
-| t | s |
-| s, x, y | m |
-| curvature | 1/m |
-| v_ref, a_ref | m/s, m/s^2 |
-| wheel_angle_deg, steering_deg | degrees at equivalent road wheel and steering wheel respectively |
-| throttle, brake | 0 to 1, positive or negative acceleration magnitude divided by its limit |
+| driver_inputs.mat | Numerički podaci za MATLAB |
+| driver_inputs.m | Generisanje timeseries signala |
+| driver_inputs.csv | Tabelarni prikaz rezultata |
+| driver_inputs.png | Grafikoni komandi vozača |
+| track_profile.png | Putanja i referentna brzina |
 
-Zero acceleration requests zero pedals. Reference velocity is a plan only. Drag, drivetrain response, steering rate, combined tire limits and feedback are absent. Actual speed and trajectory may differ. Calibrated pedal maps, track boundaries and closed-loop control are future work.
+## 7. Integracija sa Simulinkom
 
-Run check_adapter from this folder in MATLAB to check all three example exports before initializing the model. It requires at least three runs in runs/. For a single simulation run the team's initialization first in its usual directory (IzdvajanjeUglova.m clears the workspace). Then run the chosen generated script from the base workspace, for example
+Pokretanjem driver_inputs.m generišu se sledeće promenljive
+u MATLAB Workspace-u.
 
-    run('C:\path\to\run\driver_inputs.m')
+| Promenljiva | Opis | Jedinica |
+|---|---|---|
+| driverSteering | Ugao volana | deg |
+| driverSteeringRad | Ugao volana | rad |
+| driverThrottle | Komanda gasa | 0–1 |
+| driverBrake | Komanda kočnice | 0–1 |
+| driverStopTime | Trajanje simulacije | s |
 
-The script locates the adjacent MAT file via mfilename. It defines driverData, driverStopTime in seconds, driverSteering (deg), driverSteeringRad (rad), driverThrottle and driverBrake (dimensionless). The four commands are timeseries. Use linear steering interpolation and zero-order hold for pedals. Set Stop Time to driverStopTime and Start Time to 0. Match initial conditions separately for nonzero starts.
+Signali se učitavaju pomoću From Workspace blokova.
+Potrebno je proveriti jedinice upravljačkog sistema i implementirati
+konverziju komandi pedala u momente na točkovima.
 
-## Model_Vinf (1).slx integration, provisional
+## 8. Ograničenja i dalji razvoj
 
-Static inspection only. No Portimao script was present. No model files were edited. MATLAB R2025b startup failed with MathWorks service error 5202. Python readback does not verify Simulink compatibility.
+Trenutna verzija predstavlja Open-Loop Driver Model.
+Komande vozača generišu se unapred, bez povratne sprege
+sa modelom vozila.
 
-1. In a working copy, replace the top-level Step feeding the positive Sum input with From Workspace. Preserve the zero subtraction and Transfer Fcn if retaining the existing lag. Its output feeds Model vozila / Delta then Uglovi tockova / Delta_volan. Use steering wheel angle, never wheel_angle_deg. Existing Step requests 10*pi/180 at 15 s. The saved solver is ode45 with stop time 30 s. Its stored FixedStep value 0.01 does not establish a fixed input sample rate.
-2. Verify units before driving the model. The raw steering_wheel table reaches -148.5 and steer_left and steer_right look degree-valued. The initialization reads them directly, while downstream sin and cos require radians. If all three columns are confirmed degrees, convert all three workspace arrays once with deg2rad after initialization and use driverSteeringRad. If breakpoints remain degrees and outputs are converted to radians, use driverSteering. Check breakpoint coverage, neutral offset, turn sign and both front angles at a known small input before a full run. The constant ratio is an approximation of this nonlinear table.
-3. There are no external pedal ports. Add two From Workspace sources with interpolation disabled for driverThrottle and driverBrake in a test harness. Feed a team-approved torque controller with pedal scaling, speed dependence, braking distribution and torque limits. Route its four outputs through a named bus into Dinamika tockova / WheelTorques (port 2), matching T_fl, T_fr, T_rl, T_rr. Confirm units and signs with the team. The internal Step and Step1 sum is no pedal interface. Never wire normalized pedals straight to wheel torques. Without this controller only the input traces and steering connection can be tested.
+Referentna brzina predstavlja planiranu brzinu.
+Stvarna brzina zavisi od dinamike vozila.
+Pri nultom zahtevanom ubrzanju obe pedale su neaktivne,
+jer otpori kretanja još nisu modelovani u generatoru.
 
-## Skidpad
+Planirana unapređenja:
 
-Run `python skidpad.py` or use Run Python File in VS Code. Keep driver.py and adapter.m alongside it. Each run generates its own skidpad.csv plus the five standard outputs in runs/skidpad-*. The synthetic open traversal uses a 15 m entry, two right laps and two left laps at nominal radius 9.125 m, then a 20 m exit to rest. Gaussian smoothing rounds the transitions. Duration includes entry and exit and is not a competition score.
-
+- Kalibracija parametara prema stvarnom vozilu
+- Implementacija Friction Circle modela
+- Uključivanje aerodinamičkih otpora
+- Kalibracija karakteristika pedala
+- Integracija Torque Vectoring algoritma
+- Razvoj Closed-Loop Driver modela
